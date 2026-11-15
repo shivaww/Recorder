@@ -177,6 +177,39 @@ def _evict_device(dev: str):
         torch.cuda.empty_cache()
 
 
+_progress = {"steps": 0}
+
+
+def _install_progress_hook(model):
+    # Count talker generation steps (one codec_head call per step).
+    # Read-only, no GPU sync, no effect on the audio.
+    try:
+        def _count(mod, args, out):
+            _progress["steps"] += 1
+        model.model.talker.codec_head.register_forward_hook(_count)
+    except Exception as e:
+        print(f"progress hook skipped ({e})")
+
+
+def _progress_monitor(job_id, idx, total, chunk_chars, stop, every=30.0):
+    # Log steps, speed and ETA every `every` seconds while a chunk generates.
+    # Expected steps come from the chunk length: about 0.81 steps per
+    # character (12.5 steps per audio second, 15.4 characters per second).
+    import time as _time
+    expected = max(1, int(chunk_chars * 0.81))
+    t0 = _time.time()
+    warned = False
+    while not stop.wait(every):
+        steps = _progress["steps"]
+        el = _time.time() - t0
+        rate = steps / el if el > 0 else 0.0
+        eta = (expected - steps) / rate if rate > 0 and steps < expected else 0.0
+        print(f"[{job_id}] chunk {idx}/{total} step {steps} of ~{expected} ({100.0 * steps / expected:.0f}%) | audio {steps / 12.5 / 60:.1f} min | {el / 60:.1f} min elapsed | {rate:.1f} steps/s | ETA ~{eta / 60:.1f} min", flush=True)
+        if steps > expected * 1.3 and not warned:
+            warned = True
+            print(f"[{job_id}] WARNING: past 130% of the expected length, likely looping. Consider stopping.", flush=True)
+
+
 def get_model(mode: str):
     mode = mode.lower().strip()
     if mode not in MODELS:
@@ -209,6 +242,7 @@ def get_model(mode: str):
                 raise
         _loaded_dev[mode] = dev
         _split_talker_layers(_loaded[mode], dev)
+        _install_progress_hook(_loaded[mode])
         print(f"{mode} model ready")
     return _loaded[mode]
 
@@ -699,11 +733,21 @@ def _synthesize_impl(mode, text, language, speaker, instruct, ref_audio, ref_tex
     for i, chunk in enumerate(chunks):
         print(f"[{job_id}] {mode} chunk {i+1}/{len(chunks)}: {chunk[:55]}...")
         _seed_everything(i)
-        wav, sr = generate_one(
-            model, mode, chunk, language, speaker, instruct,
-            ref_audio, ref_text, design_prompt, speed,
-            clone_prompt=clone_prompt
-        )
+        _progress["steps"] = 0
+        _stop = threading.Event()
+        threading.Thread(
+            target=_progress_monitor,
+            args=(job_id, i + 1, len(chunks), len(chunk), _stop),
+            daemon=True,
+        ).start()
+        try:
+            wav, sr = generate_one(
+                model, mode, chunk, language, speaker, instruct,
+                ref_audio, ref_text, design_prompt, speed,
+                clone_prompt=clone_prompt
+            )
+        finally:
+            _stop.set()
         # Trim the model's own leading/trailing silence so we own the seam.
         wav = _trim_silence(wav, sr)
         # Leak trim net retired: x-vector-only cloning removes the ICL
