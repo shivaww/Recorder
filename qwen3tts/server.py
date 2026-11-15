@@ -111,19 +111,58 @@ _loaded_dev = {}
 
 
 def _device_for(mode: str) -> str:
-    """Spread models across GPUs: custom->0, clone->1, design->0 (2 GPUs)."""
+    """Primary GPU for every mode; each model is also split over the other GPUs."""
     if DEVICE != "cuda":
         return "cpu"
-    order = ["custom", "clone", "design"]
-    return f"cuda:{order.index(mode) % torch.cuda.device_count()}"
+    return "cuda:0"
 
 
-def _load_device_map(dev: str):
-    """Split each model across all GPUs so no card sits idle and the KV cache
-    of long jobs is shared. Single GPU or CPU keeps the original device."""
-    if DEVICE == "cuda" and torch.cuda.device_count() > 1:
-        return "balanced"
-    return dev
+def _to_dev(obj, dev):
+    """Move every tensor inside obj (nested tuple/list/dict) to dev."""
+    if torch.is_tensor(obj):
+        return obj if obj.device == dev else obj.to(dev)
+    if isinstance(obj, tuple):
+        return tuple(_to_dev(x, dev) for x in obj)
+    if isinstance(obj, list):
+        return [_to_dev(x, dev) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _to_dev(v, dev) for k, v in obj.items()}
+    return obj
+
+
+def _split_talker_layers(model, primary: str):
+    """Spread the talker decoder layers (most weights plus the whole KV cache)
+    over all GPUs. Embeddings, speaker encoder, code predictor and speech
+    tokenizer stay on the primary GPU, so no op ever mixes devices (that is
+    what broke device_map=balanced). Any failure leaves the model unsplit."""
+    if DEVICE != "cuda" or torch.cuda.device_count() < 2:
+        return
+    prim = torch.device(primary)
+    layers = None
+    try:
+        layers = model.model.talker.model.layers
+        n = len(layers)
+        keep = max(1, n * 2 // 5)
+        other = torch.device(f"cuda:{(prim.index + 1) % torch.cuda.device_count()}")
+
+        def _pre(mod, args, kwargs):
+            return _to_dev(args, other), _to_dev(kwargs, other)
+
+        def _post(mod, args, out):
+            return _to_dev(out, prim)
+
+        for i in range(keep, n):
+            layers[i].to(other)
+        for i in range(keep, n):
+            layers[i].register_forward_pre_hook(_pre, with_kwargs=True)
+        layers[n - 1].register_forward_hook(_post)
+        torch.cuda.empty_cache()
+        print(f"talker layers {keep}-{n - 1} on {other}, layers 0-{keep - 1} and the rest on {prim}")
+    except Exception as e:
+        print(f"layer split skipped ({e}); model stays on {primary}")
+        if layers is not None:
+            for l in layers:
+                l.to(prim)
 
 
 def _evict_device(dev: str):
@@ -147,7 +186,7 @@ def get_model(mode: str):
         _evict_device(dev)
         print(f"Loading {MODELS[mode]} on {dev} ...")
         kwargs = {
-            "device_map": _load_device_map(dev),
+            "device_map": dev,
             "dtype": MODEL_DTYPE,
         }
         if DEVICE == "cuda":
@@ -166,14 +205,10 @@ def get_model(mode: str):
             if "attention" in str(e).lower() or "attn" in str(e).lower():
                 kwargs.pop("attn_implementation", None)
                 _loaded[mode] = Qwen3TTSModel.from_pretrained(MODELS[mode], **kwargs)
-            elif kwargs["device_map"] != dev:
-                # Split load unsupported by this build: back to one GPU.
-                print(f"balanced load failed ({e}); falling back to {dev}")
-                kwargs["device_map"] = dev
-                _loaded[mode] = Qwen3TTSModel.from_pretrained(MODELS[mode], **kwargs)
             else:
                 raise
         _loaded_dev[mode] = dev
+        _split_talker_layers(_loaded[mode], dev)
         print(f"{mode} model ready")
     return _loaded[mode]
 
