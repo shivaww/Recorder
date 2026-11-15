@@ -118,6 +118,14 @@ def _device_for(mode: str) -> str:
     return f"cuda:{order.index(mode) % torch.cuda.device_count()}"
 
 
+def _load_device_map(dev: str):
+    """Split each model across all GPUs so no card sits idle and the KV cache
+    of long jobs is shared. Single GPU or CPU keeps the original device."""
+    if DEVICE == "cuda" and torch.cuda.device_count() > 1:
+        return "balanced"
+    return dev
+
+
 def _evict_device(dev: str):
     """Unload any model already holding this device so the next one fits."""
     for m in [k for k, d in _loaded_dev.items() if d == dev]:
@@ -139,7 +147,7 @@ def get_model(mode: str):
         _evict_device(dev)
         print(f"Loading {MODELS[mode]} on {dev} ...")
         kwargs = {
-            "device_map": dev,
+            "device_map": _load_device_map(dev),
             "dtype": MODEL_DTYPE,
         }
         if DEVICE == "cuda":
@@ -157,6 +165,11 @@ def get_model(mode: str):
             # Last resort: attention-related rejection -> retry with default.
             if "attention" in str(e).lower() or "attn" in str(e).lower():
                 kwargs.pop("attn_implementation", None)
+                _loaded[mode] = Qwen3TTSModel.from_pretrained(MODELS[mode], **kwargs)
+            elif kwargs["device_map"] != dev:
+                # Split load unsupported by this build: back to one GPU.
+                print(f"balanced load failed ({e}); falling back to {dev}")
+                kwargs["device_map"] = dev
                 _loaded[mode] = Qwen3TTSModel.from_pretrained(MODELS[mode], **kwargs)
             else:
                 raise
